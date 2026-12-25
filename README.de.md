@@ -27,7 +27,7 @@ Schneidet, verbindet, verbessert und komprimiert deine Videos. Stets zu Diensten
 
 Öffnet unter anderem MP4, MOV, MKV, AVI, WMV, MPG, TS, WebM und MXF. FFmpeg ist eingebaut, du musst nichts zusätzlich installieren.
 
-Alles läuft auf deinem Mac. Die App schickt nichts ins Internet, und deine Originale werden nicht verändert.
+Alles läuft auf deinem Mac, und deine Originale werden nicht verändert. Ins Internet geht die App nur für Updates: Dann fragt sie bei GitHub nach der neuesten Version. Die Suche beim Start ist ab Werk ausgeschaltet.
 
 ## Installation
 
@@ -36,6 +36,12 @@ Alles läuft auf deinem Mac. Die App schickt nichts ins Internet, und deine Orig
 3. Systemeinstellungen > Datenschutz & Sicherheit öffnen, nach unten scrollen und auf „Dennoch öffnen“ klicken.
 
 Auf einem der getesteten Macs hüpfte das Symbol danach nur im Dock. Dort war leider einmal ein Neustart des Macs nötig, seitdem startet die App normal.
+
+## Updates
+
+Unter „Movie Butler > Einstellungen > Allgemein“ kannst du „Beim Start nach Updates suchen“ einschalten oder „Jetzt suchen“ klicken. Die App lädt eine neue Version als ZIP in den Ordner „Downloads“. Movie Butler beenden, ZIP öffnen und die neue App in den Programme-Ordner ziehen. Blockiert macOS sie, hilft wieder „Dennoch öffnen“.
+
+Version 1.74.0 hat noch keine Update-Suche, lade die neue Version hier einmal selbst.
 
 ## Erste Schritte
 

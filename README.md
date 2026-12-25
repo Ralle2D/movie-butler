@@ -27,7 +27,7 @@ Trims, joins, enhances and compresses your videos. At your service.
 
 Opens MP4, MOV, MKV, AVI, WMV, MPG, TS, WebM, MXF and more. FFmpeg is built in, there is nothing else to install.
 
-Everything happens on your Mac. The app does not send anything to the internet, and your originals are not changed.
+Everything happens on your Mac, and your originals are not changed. The app only goes online for updates: it then asks GitHub for the latest version. Checking at launch is off by default.
 
 ## Installation
 
@@ -36,6 +36,12 @@ Everything happens on your Mac. The app does not send anything to the internet, 
 3. Open System Settings > Privacy & Security, scroll down and click "Open Anyway".
 
 On one of the Macs I tested, the icon just kept bouncing in the Dock. Unfortunately, that Mac had to be restarted once. The app has opened normally since then.
+
+## Updates
+
+In "Movie Butler > Settings > General" you can turn on "Check for updates at launch" or click "Check Now". The app downloads a new version as a ZIP file to your Downloads folder. Quit Movie Butler, open the ZIP file and drag the new app into the Applications folder. If macOS blocks it, use "Open Anyway" again.
+
+Version 1.74.0 can't check for updates yet, so download the new version here once.
 
 ## Getting started
 

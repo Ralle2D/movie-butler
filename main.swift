@@ -8,6 +8,7 @@ import Combine
 import IOKit.ps
 import AVKit
 import CoreImage
+import CryptoKit
 
 /// Läuft der Mac gerade auf Akku?
 func onBattery() -> Bool {
@@ -16,7 +17,7 @@ func onBattery() -> Bool {
     return (type as String) == kIOPSBatteryPowerValue
 }
 
-let appVersion = "1.74.0"
+let appVersion = "1.75.0"
 let audioKbps = 160.0
 let videoExtensions: Set<String> = ["mkv", "mp4", "m4v", "avi", "mov", "wmv", "mpg", "mpeg", "ts", "m2ts", "mts",
                                     "webm", "flv", "vob", "ogv", "divx", "3gp", "asf", "rm", "rmvb", "mxf"]
@@ -6189,6 +6190,145 @@ struct MuxView: View {
     }
 }
 
+// MARK: - Update-Suche
+
+/// Fragt bei GitHub nach der neuesten Version und lädt sie auf Wunsch als ZIP. Installiert wird nichts.
+/// Ohne den Schalter in den Einstellungen geht die App von sich aus nie ins Internet.
+final class Updates: ObservableObject {
+    static let shared = Updates()
+    struct Release: Equatable { var version: String, url: URL, sha256: String }
+    enum State: Equatable { case idle, searching, current, found(Release), loading(Double), loaded(URL), failed(String) }
+
+    @Published var atStart = UserDefaults.standard.bool(forKey: "updateSuche") {
+        didSet { UserDefaults.standard.set(atStart, forKey: "updateSuche") }
+    }
+    @Published var state = State.idle
+    var api = URL(string: "https://api.github.com/repos/Ralle2D/movie-butler/releases/latest")!
+    var installed = appVersion
+    private var watch: NSKeyValueObservation?
+    private let session: URLSession = {
+        let c = URLSessionConfiguration.ephemeral   // keine Cookies, kein Zwischenspeicher
+        c.timeoutIntervalForRequest = 15
+        c.httpAdditionalHeaders = ["User-Agent": "Movie Butler", "Accept": "application/vnd.github+json"]
+        return URLSession(configuration: c)
+    }()
+
+    var busy: Bool { if case .loading = state { return true }; return state == .searching }
+
+    var text: String {
+        switch state {
+        case .idle: return tr("Installiert ist \(installed)", "You have \(installed)")
+        case .searching: return tr("Suche läuft …", "Checking…")
+        case .current: return tr("\(installed) ist die neueste Version", "\(installed) is the latest version")
+        case .found(let r): return tr("\(r.version) ist verfügbar", "\(r.version) is available")
+        case .loading(let p): return tr("Update wird geladen: \(Int(p * 100)) %", "Downloading update: \(Int(p * 100))%")
+        case .loaded(let u): return tr("Geladen: \(u.lastPathComponent)", "Downloaded: \(u.lastPathComponent)")
+        case .failed(let t): return t
+        }
+    }
+
+    /// „1.10.0“ ist neuer als „1.9.2“
+    static func newer(_ a: String, than b: String) -> Bool {
+        let x = a.split(separator: ".").map { Int($0) ?? 0 }, y = b.split(separator: ".").map { Int($0) ?? 0 }
+        for i in 0..<max(x.count, y.count) {
+            let p = i < x.count ? x[i] : 0, q = i < y.count ? y[i] : 0
+            if p != q { return p > q }
+        }
+        return false
+    }
+
+    /// Antwort von GitHub lesen; geladen wird nur eine ZIP von github.com, zu der eine Prüfsumme vorliegt
+    static func parse(_ data: Data) -> Release? {
+        guard let d = try? JSONSerialization.jsonObject(with: data) as? [String: Any], let tag = d["tag_name"] as? String,
+              let assets = d["assets"] as? [[String: Any]] else { return nil }
+        let version = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
+        for a in assets {
+            guard let n = a["name"] as? String, n.hasPrefix("Movie-Butler-"), n.hasSuffix(".zip"),
+                  let u = (a["browser_download_url"] as? String).flatMap(URL.init(string:)), u.scheme == "https", u.host == "github.com",
+                  let h = a["digest"] as? String, h.hasPrefix("sha256:") else { continue }
+            return Release(version: version, url: u, sha256: String(h.dropFirst(7)))
+        }
+        return nil
+    }
+
+    func searchAtStart() {
+        guard atStart else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { self.search(quiet: true) }
+    }
+
+    /// quiet: beim Start, Fehler stehen dann nur im Protokoll
+    func search(quiet: Bool = false, ask: Bool = true) {
+        guard !busy else { return }
+        state = .searching
+        session.dataTask(with: api) { data, resp, err in
+            let ok = (resp as? HTTPURLResponse)?.statusCode == 200
+            let r = ok ? data.flatMap(Updates.parse) : nil
+            DispatchQueue.main.async {
+                guard let r else {
+                    log("Update-Suche: \(err?.localizedDescription ?? "keine brauchbare Antwort (\((resp as? HTTPURLResponse)?.statusCode ?? 0))")")
+                    self.state = quiet ? .idle : .failed(err != nil ? tr("Keine Verbindung zu GitHub", "Can’t connect to GitHub") : tr("GitHub hat keine Version gemeldet", "GitHub didn’t report a version"))
+                    return
+                }
+                guard Updates.newer(r.version, than: self.installed) else { self.state = .current; return }
+                self.state = .found(r)
+                if ask { self.offer(r) }
+            }
+        }.resume()
+    }
+
+    func offer(_ r: Release) {
+        // steht gerade ein anderer Dialog offen, nicht dazwischenfunken
+        if NSApp.modalWindow != nil { DispatchQueue.main.asyncAfter(deadline: .now() + 2) { self.offer(r) }; return }
+        let a = NSAlert()
+        a.messageText = tr("Movie Butler \(r.version) ist verfügbar", "Movie Butler \(r.version) is available")
+        a.informativeText = tr("Installiert ist \(installed).", "You have \(installed).")
+        a.addButton(withTitle: tr("Laden", "Download")); a.addButton(withTitle: tr("Später", "Later"))
+        if a.runModal() == .alertFirstButtonReturn { load(r) }
+    }
+
+    func load(_ r: Release, into folder: URL? = nil) {
+        guard !busy, let dir = folder ?? FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first else { return }
+        state = .loading(0)
+        let t = session.downloadTask(with: r.url) { tmp, resp, err in
+            let result: State
+            do {
+                if let err { throw err }
+                guard let tmp, (resp as? HTTPURLResponse)?.statusCode == 200 else { throw Failure(tr("GitHub hat die Datei nicht geliefert", "GitHub didn’t deliver the file")) }
+                let hash = SHA256.hash(data: try Data(contentsOf: tmp, options: .mappedIfSafe)).map { String(format: "%02x", $0) }.joined()
+                guard hash == r.sha256.lowercased() else { throw Failure(tr("Prüfsumme stimmt nicht", "Checksum doesn’t match")) }
+                let base = r.url.deletingPathExtension().lastPathComponent
+                var to = dir.appendingPathComponent(base + ".zip"), n = 2
+                while FileManager.default.fileExists(atPath: to.path) { to = dir.appendingPathComponent("\(base) \(n).zip"); n += 1 }
+                try FileManager.default.moveItem(at: tmp, to: to)
+                // wie beim Laden im Browser kennzeichnen, damit macOS die neue App beim ersten Öffnen prüft
+                var v = URLResourceValues()
+                v.quarantineProperties = [kLSQuarantineAgentNameKey as String: "Movie Butler", kLSQuarantineTypeKey as String: kLSQuarantineTypeOtherDownload as String]
+                try to.setResourceValues(v)
+                result = .loaded(to)
+            } catch { result = .failed(error.localizedDescription) }
+            DispatchQueue.main.async {
+                self.watch = nil
+                self.state = result
+                switch result {
+                case .loaded(let u): log("Update geladen: \(u.lastPathComponent)"); if folder == nil { NSWorkspace.shared.activateFileViewerSelecting([u]) }
+                case .failed(let why):
+                    log("Update nicht geladen: \(why)")
+                    guard folder == nil else { return }
+                    let a = NSAlert(); a.messageText = tr("Update nicht geladen", "Update not downloaded"); a.informativeText = why; a.runModal()
+                default: break
+                }
+            }
+        }
+        watch = t.progress.observe(\.fractionCompleted) { p, _ in
+            let f = p.fractionCompleted
+            DispatchQueue.main.async { if case .loading = self.state { self.state = .loading(min(1, max(0, f))) } }
+        }
+        t.resume()
+    }
+
+    struct Failure: LocalizedError { let t: String; init(_ t: String) { self.t = t }; var errorDescription: String? { t } }
+}
+
 // MARK: - Oberfläche
 
 /// Hilfetexte am Mauszeiger, abschaltbar in den Einstellungen
@@ -6680,6 +6820,7 @@ struct ButlerMark: View {
 
 struct ContentView: View {
     @EnvironmentObject var q: Queue
+    @ObservedObject var updates = Updates.shared
     /// Breite der rechten Spalte: fest, nur die Filmliste gibt nach
     static let inspectorW: CGFloat = 360
 
@@ -6775,6 +6916,7 @@ struct ContentView: View {
                 .fixedSize()
                 .tip(tr("Neue Dateien automatisch kodieren: ", "Encode new files automatically: ") + q.watchFolders.map(\.path).joined(separator: ", "))
             }
+            if case .loading = updates.state { Text(updates.text).foregroundStyle(.secondary).monospacedDigit().fixedSize() }
             Spacer()
             if q.running && !q.lowPowerNote.isEmpty {
                 Label(q.lowPowerNote, systemImage: q.lowPowerNote.hasSuffix(tr("aus", "off")) ? "bolt" : "leaf")
@@ -6821,6 +6963,7 @@ struct ContentView: View {
 
 struct SettingsView: View {
     @EnvironmentObject var q: Queue
+    @ObservedObject var updates = Updates.shared
     @ObservedObject var tips = Tips.shared
 
     var body: some View {
@@ -6867,6 +7010,14 @@ struct SettingsView: View {
             }
             Section(tr("Bedienung", "Interface")) {
                 Toggle(tr("Hilfetexte am Mauszeiger", "Show help tags on hover"), isOn: $tips.on)
+            }
+            Section("Updates") {
+                Toggle(tr("Beim Start nach Updates suchen", "Check for updates at launch"), isOn: $updates.atStart)
+                HStack {
+                    Text(updates.text).foregroundStyle(.secondary).monospacedDigit()
+                    Spacer()
+                    Button(tr("Jetzt suchen", "Check Now")) { updates.search() }.disabled(updates.busy)
+                }
             }
         }
         .formStyle(.grouped)
@@ -7428,6 +7579,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Falls die App beim letzten Mal mitten im Lauf beendet wurde oder abgestürzt ist: Energiesparmodus zurück
     func applicationDidFinishLaunching(_ notification: Notification) {
+        Updates.shared.searchAtStart()
         sharedQueue.lowPowerResume()
         // ⌘A wählt alle Filme, Esc hebt die Auswahl auf (nicht beim Tippen in einem Feld, nicht im Bearbeiten-Fenster)
         NSEvent.addLocalMonitorForEvents(matching: .keyDown) { e in
@@ -7616,6 +7768,24 @@ if let i = cli.firstIndex(of: "--mux"), cli.count > i + 3 {
         let (st, tail) = Muxer.run(Muxer.muxArgs(m.video!, m.audio!, name: "Test", to: URL(fileURLWithPath: cli[i + 3])), duration: m.video!.videoLength)
         print(st == 0 ? "OK" : "FEHLER", m.audio!.audioText, "|", m.lengthNote?.0 ?? "", tail); exit(st)
     } catch { print("FEHLER", error.localizedDescription); exit(1) }
+}
+// Testmodus: "Movie Butler" --updatetest <Ordner>: Suche und Download mit der echten GitHub-Seite, ohne Dialoge
+if let i = cli.firstIndex(of: "--updatetest"), cli.count > i + 1 {
+    let u = Updates.shared, dir = URL(fileURLWithPath: cli[i + 1]), real = u.api
+    func wait() { let e = Date().addingTimeInterval(60); repeat { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) } while u.busy && Date() < e }
+    print("Vergleich:", Updates.newer("1.10.0", than: "1.9.2"), Updates.newer("1.74.0", than: "1.75.0"), Updates.newer("1.75.0", than: "1.75.0"), Updates.newer("2.0", than: "1.75.0"))
+    u.search(ask: false); wait(); print("jetzige Version:", u.text)
+    u.installed = "1.0.0"; u.search(ask: false); wait(); print("alte Version:", u.text)
+    if case .found(let r) = u.state {
+        u.load(r, into: dir); wait(); print("Download:", u.text)
+        u.load(r, into: dir); wait(); print("noch einmal:", u.text)
+        var x = r; x.sha256 = String(repeating: "0", count: 64); u.load(x, into: dir); wait(); print("falsche Prüfsumme:", u.text)
+        x = r; x.url = r.url.deletingLastPathComponent().appendingPathComponent("gibtsnicht.zip"); u.load(x, into: dir); wait(); print("fehlende Datei:", u.text)
+    }
+    u.api = URL(string: "https://api.github.com/repos/Ralle2D/gibtsnicht/releases/latest")!; u.search(ask: false); wait(); print("falsche Adresse:", u.text)
+    u.api = URL(string: "https://gibtsnicht.invalid/")!; u.search(ask: false); wait(); print("ohne Verbindung:", u.text)
+    u.search(quiet: true, ask: false); wait(); print("ohne Verbindung beim Start: „\(u.text)“")
+    u.api = real; exit(0)
 }
 // Testmodus: "Movie Butler" --startbild <Bild.png> [hell]: zeichnet das leere Hauptfenster
 if let i = cli.firstIndex(of: "--startbild"), cli.count > i + 1 {
