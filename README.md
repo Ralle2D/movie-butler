@@ -56,7 +56,7 @@ Everything else is explained in the app's Help menu.
 - The finished video has one stereo audio track (AAC). Subtitles are not included.
 - HDR is converted to SDR.
 - (De)muxing only copies the video, so it keeps its format. This works with H.264, HEVC and AV1. The audio can come from any common audio file.
-- Videos that macOS can't play (MKV, for example) are shown as still frames in the preview. Editing and encoding work anyway.
+- Videos that macOS can't play (MKV, AVI or WMV, for example) are played through FFmpeg in the preview, up to 1280 pixels wide. If the Mac is not fast enough, the preview skips frames. The finished video is not affected.
 - Your Mac encodes faster with Low Power Mode off. The app asks whether to turn it off while encoding. If you agree, macOS asks for your password once. This creates the file `/etc/sudoers.d/moviebutler`, which only allows switching Low Power Mode. If you choose "Leave On", nothing is set up.
 
 ## Tested with

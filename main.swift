@@ -17,7 +17,7 @@ func onBattery() -> Bool {
     return (type as String) == kIOPSBatteryPowerValue
 }
 
-let appVersion = "1.75.0"
+let appVersion = "1.76.0"
 let audioKbps = 160.0
 let videoExtensions: Set<String> = ["mkv", "mp4", "m4v", "avi", "mov", "wmv", "mpg", "mpeg", "ts", "m2ts", "mts",
                                     "webm", "flv", "vob", "ogv", "divx", "3gp", "asf", "rm", "rmvb", "mxf"]
@@ -452,6 +452,8 @@ struct MediaInfo {
     var mainFilters: [String] {
         deintFilter + preFilters + denoiseFilter + (needsResize ? [scaleFilter] : []) + ["format=yuv420p"] + sharpenFilter + postFilters
     }
+    /// große Bilder entpackt der Apple-Chip schneller (4K: 1,2 statt 2,6 s für 5 s Film), Full HD nicht; gemessen 2026-12-26
+    var chipDecode: Bool { (videoCodec == "hevc" || videoCodec == "h264") && width * height > 1920 * 1200 }
     static let hdrInput = ["-hwaccel", "videotoolbox", "-hwaccel_output_format", "videotoolbox_vld"]
     static let hdrFilters = ["scale_vt=color_matrix=bt709:color_primaries=bt709:color_transfer=bt709", "hwdownload", "format=p010le"]
     var filterText: String {
@@ -3024,7 +3026,7 @@ final class PreviewCompositor: NSObject, AVVideoCompositing {
     let sourcePixelBufferAttributes: [String: Any]? = PreviewCompositor.format
     let requiredPixelBufferAttributesForRenderContext: [String: Any] = PreviewCompositor.format
     private let queue = DispatchQueue(label: "vorschau", qos: .userInteractive)
-    private static let context = CIContext(options: [.cacheIntermediates: false])
+    static let context = CIContext(options: [.cacheIntermediates: false])
     func renderContextChanged(_ c: AVVideoCompositionRenderContext) {}
 
     /// Größe und Bildtakt wie von macOS vorgeschlagen, gezeichnet wird mit diesem Compositor
@@ -3037,17 +3039,38 @@ final class PreviewCompositor: NSObject, AVVideoCompositing {
         return v
     }
 
+    static func colored(_ box: ColorBox) -> Bool {
+        let (b, c, s, w, l) = box.get()
+        return abs(b) > 0.001 || abs(c) > 0.001 || abs(s - 1) > 0.001 || abs(w) > 0.001 || l > 0.001 || box.white() != nil
+    }
+
+    /// Bildregler und Blende (k = Helligkeit 0…1); nil: nichts zu tun
+    static func adjust(_ src: CIImage, _ box: ColorBox, _ k: Double) -> CIImage? {
+        let on = colored(box)
+        guard on || k < 0.999 else { return nil }
+        var img = src
+        if on { let (b, c, s, w, l) = box.get(); img = previewColor(img, mids: b, curve: c, saturation: s, warmth: w, look: l, white: box.white()) }
+        if k < 0.999 {
+            // Blende nach Schwarz wie FFmpegs fade, Helligkeit linear im Bildsignal. Core Image rechnet mit linearem Licht,
+            // darum vorher umrechnen und danach zurück (bis 1.75.0 war die Blende in der Mitte zu hell)
+            let v = CGFloat(max(0, k))
+            img = img.applyingFilter("CILinearToSRGBToneCurve").applyingFilter("CIColorMatrix", parameters: [
+                "inputRVector": CIVector(x: v, y: 0, z: 0, w: 0), "inputGVector": CIVector(x: 0, y: v, z: 0, w: 0),
+                "inputBVector": CIVector(x: 0, y: 0, z: v, w: 0), "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 1)]).applyingFilter("CISRGBToneCurveToLinear")
+        }
+        return img
+    }
+
     func startRequest(_ req: AVAsynchronousVideoCompositionRequest) {
         queue.async {
             guard let ins = req.videoCompositionInstruction as? PreviewInstruction, let buf = req.sourceFrame(byTrackID: ins.track) else {
                 req.finish(with: NSError(domain: tr("Vorschau", "Preview"), code: 1)); return
             }
-            let (b, c, s, w, l) = ins.box.get(), wb = ins.box.white(), k = ins.box.fade(at: ins.source(req.compositionTime.seconds))
-            let colored = abs(b) > 0.001 || abs(c) > 0.001 || abs(s - 1) > 0.001 || abs(w) > 0.001 || l > 0.001 || wb != nil
+            let k = ins.box.fade(at: ins.source(req.compositionTime.seconds))
             let size = req.renderContext.size
             let fits = ins.turn.isIdentity && CVPixelBufferGetWidth(buf) == Int(size.width) && CVPixelBufferGetHeight(buf) == Int(size.height)
             // nichts zu tun: Bild unverändert durchreichen
-            if !colored && k >= 0.999 && fits { req.finish(withComposedVideoFrame: buf); return }
+            if !PreviewCompositor.colored(ins.box) && k >= 0.999 && fits { req.finish(withComposedVideoFrame: buf); return }
             guard let out = req.renderContext.newPixelBuffer() else { req.finish(with: NSError(domain: tr("Vorschau", "Preview"), code: 2)); return }
             var img = CIImage(cvPixelBuffer: buf)
             if !fits {
@@ -3057,19 +3080,274 @@ final class PreviewCompositor: NSObject, AVVideoCompositing {
                 img = img.transformed(by: CGAffineTransform(translationX: -img.extent.minX, y: -img.extent.minY))
                 img = img.transformed(by: CGAffineTransform(scaleX: size.width / img.extent.width, y: size.height / img.extent.height))
             }
-            if colored { img = previewColor(img, mids: b, curve: c, saturation: s, warmth: w, look: l, white: wb) }
-            if k < 0.999 {
-                // Blende nach Schwarz wie FFmpegs fade (Helligkeit linear im Bildsignal)
-                let v = CGFloat(max(0, k))
-                img = img.applyingFilter("CIColorMatrix", parameters: [
-                    "inputRVector": CIVector(x: v, y: 0, z: 0, w: 0), "inputGVector": CIVector(x: 0, y: v, z: 0, w: 0),
-                    "inputBVector": CIVector(x: 0, y: 0, z: v, w: 0), "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 1)])
-            }
+            img = PreviewCompositor.adjust(img, ins.box, k) ?? img
             CVBufferPropagateAttachments(buf, out)   // Farbprofil behalten, sonst wird das Bild dunkler angezeigt
             PreviewCompositor.context.render(img, to: out)
             req.finish(withComposedVideoFrame: out)
         }
     }
+}
+
+/// Tonblende der Vorschau: Lautstärke am Anfang und Ende eines Bildes wie afade, Bilder in entfernten Bereichen zählen nicht
+struct SoundFade {
+    var inF = 0, outF = 0, cuts: [ClosedRange<Int>] = [], fadeIn = false, fadeOut = false, n = 1.0
+    private func kept(_ f: Int) -> Int { f - inF - cuts.reduce(0) { $0 + max(0, min($1.upperBound, f - 1) - max($1.lowerBound, inF) + 1) } }
+    func gain(_ f: Int) -> (Float, Float) {
+        guard fadeIn || fadeOut, f >= inF, f <= outF else { return (1, 1) }
+        let k = kept(f), total = kept(outF + 1)
+        func g(_ k: Int) -> Float { Float(max(0, min(1, fadeIn ? Double(k) / n : 1, fadeOut ? Double(total - k) / n : 1))) }
+        return (g(k), g(k + 1))
+    }
+}
+
+/// Spielt Formate ab, die macOS nicht kennt (MKV, AVI, WMV): FFmpeg liefert laufend verkleinerte Rohbilder und Ton,
+/// Apples Synchronizer zeigt beides im richtigen Takt. Es entsteht keine Datei. Bildregler und Blenden wie im Player.
+final class StreamPlayer {
+    struct Plan {
+        var path = "", video = 0, audio: Int?, width = 0, height = 0, fps = 25.0, rate = "25"
+        var head = "", hdr = false, chip = false
+        var pieces: [EditModel.Piece] = []
+        var total: Int { pieces.last.map { $0.at + $0.to - $0.from + 1 } ?? 0 }
+    }
+    /// ein Start bis zum Anhalten; die Schleifen hören auf, sobald stopped gesetzt ist
+    private final class Run {
+        let plan: Plan
+        private let lock = NSLock()
+        private var procs: [Process] = [], off = false
+        var videoReady = false, audioReady = false, started = false, waiting = false
+        init(_ p: Plan) { plan = p }
+        var stopped: Bool { lock.lock(); defer { lock.unlock() }; return off }
+        func start(_ args: [String]) -> FileHandle? {
+            guard let ffmpeg = Tools.ffmpeg else { return nil }
+            let p = Process(), o = Pipe()
+            p.executableURL = URL(fileURLWithPath: ffmpeg); p.arguments = ["-hide_banner", "-nostdin", "-v", "error"] + args
+            p.standardOutput = o; p.standardError = FileHandle.nullDevice
+            lock.lock(); defer { lock.unlock() }
+            guard !off, (try? p.run()) != nil else { return nil }
+            procs.removeAll { !$0.isRunning }
+            procs.append(p)
+            return o.fileHandleForReading
+        }
+        func stop() { lock.lock(); off = true; procs.forEach { if $0.isRunning { kill($0.processIdentifier, SIGKILL) } }; procs = []; lock.unlock() }
+    }
+
+    let layer = AVSampleBufferDisplayLayer()
+    private let sync = AVSampleBufferRenderSynchronizer(), sound = AVSampleBufferAudioRenderer()
+    private let videoQueue = DispatchQueue(label: "strom.bild", qos: .userInteractive), audioQueue = DispatchQueue(label: "strom.ton", qos: .userInteractive)
+    private let box: ColorBox
+    private var run: Run?, observer: Any?
+    private let lock = NSLock()
+    private var fadeNow = SoundFade()
+    var fade: SoundFade { get { lock.lock(); defer { lock.unlock() }; return fadeNow } set { lock.lock(); fadeNow = newValue; lock.unlock() } }
+    /// auf dem Hauptthread: es läuft; gezeigtes Bild (Nummer im gekürzten Film); Ende erreicht; nichts zu lesen
+    var onStart: () -> Void = {}, onFrame: (Int) -> Void = { _ in }, onEnd: () -> Void = {}, onFail: () -> Void = {}
+    /// nur für den Test
+    var tapVideo: ((Int, CVPixelBuffer, Double) -> Void)?, tapAudio: ((Int, [Float]) -> Void)?
+    private(set) var dropped = 0, waits = 0
+    var volume: Float { get { sound.volume } set { sound.volume = newValue } }
+    static let rate = 48000
+
+    init(_ box: ColorBox) {
+        self.box = box
+        layer.videoGravity = .resize
+        sync.addRenderer(layer.sampleBufferRenderer)
+        sync.addRenderer(sound)
+        observer = sync.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 50), queue: .main) { [weak self] t in
+            guard let self, let r = self.run, r.started, self.sync.rate > 0 else { return }
+            let f = Int(t.seconds * r.plan.fps + 0.001)
+            if f >= r.plan.total { self.onEnd() } else if f >= 0 { self.onFrame(f) }
+        }
+    }
+    deinit { run?.stop(); if let o = observer { sync.removeTimeObserver(o) } }
+
+    private var clock: Double { CMTimebaseGetTime(sync.timebase).seconds }
+
+    func play(_ plan: Plan) {
+        stop()
+        let r = Run(plan)
+        run = r; dropped = 0; waits = 0
+        r.audioReady = plan.audio == nil
+        sync.setRate(0, time: .zero)
+        videoQueue.async { [weak self] in self?.pumpVideo(r) }
+        if plan.audio != nil { audioQueue.async { [weak self] in self?.pumpAudio(r) } }
+    }
+
+    func stop() {
+        run?.stop(); run = nil
+        sync.setRate(0, time: sync.currentTime())
+        sound.flush()
+    }
+
+    private func ready(_ r: Run, video: Bool) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.run === r, !r.started else { return }
+            if video { r.videoReady = true } else { r.audioReady = true }
+            guard r.videoReady, r.audioReady else { return }
+            r.started = true
+            self.sync.setRate(1, time: .zero)
+            self.onStart()
+        }
+    }
+
+    private static func fill(_ h: FileHandle, _ p: UnsafeMutableRawPointer, _ n: Int) -> Int {
+        var got = 0
+        while got < n {
+            let k = read(h.fileDescriptor, p + got, n - got)
+            if k > 0 { got += k } else if k < 0 && errno == EINTR { continue } else { break }
+        }
+        return got
+    }
+
+    private func open(_ r: Run, _ k: Int, hdr: Bool, chip: Bool) -> FileHandle? {
+        let p = r.plan, x = p.pieces[k], n = x.to - x.from + 1
+        let vf = (hdr ? MediaInfo.hdrFilters.joined(separator: ",") + "," : "") + p.head
+            + "scale=\(p.width):\(p.height):out_color_matrix=bt709:out_range=tv,setsar=1,format=nv12,setpts=PTS-STARTPTS,fps=\(p.rate)"
+        return r.start((hdr ? MediaInfo.hdrInput : chip ? ["-hwaccel", "videotoolbox"] : [])
+            + ["-ss", String(format: "%.4f", max(0, (Double(x.from) - 0.5) / p.fps)), "-i", p.path, "-map", "0:\(p.video)", "-vf", vf,
+               "-frames:v", "\(n)", "-f", "rawvideo", "-"])
+    }
+
+    private func pumpVideo(_ r: Run) {
+        let p = r.plan, w = p.width, h = p.height, size = w * h * 3 / 2
+        guard !r.stopped else { return }
+        let show = layer.sampleBufferRenderer
+        show.flush()
+        var pool: CVPixelBufferPool?
+        CVPixelBufferPoolCreate(nil, nil, [kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, kCVPixelBufferWidthKey: w,
+                                           kCVPixelBufferHeightKey: h, kCVPixelBufferIOSurfacePropertiesKey: [:] as [String: Any], kCVPixelBufferMetalCompatibilityKey: true] as CFDictionary, &pool)
+        guard let pool else { return }
+        func buffer() -> CVPixelBuffer? {
+            var b: CVPixelBuffer?
+            CVPixelBufferPoolCreatePixelBuffer(nil, pool, &b)
+            if let b {
+                CVBufferSetAttachment(b, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, .shouldPropagate)
+                CVBufferSetAttachment(b, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, .shouldPropagate)
+                CVBufferSetAttachment(b, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, .shouldPropagate)
+            }
+            return b
+        }
+        let raw = UnsafeMutableRawPointer.allocate(byteCount: size, alignment: 64)
+        defer { raw.deallocate() }
+        var hdr = p.hdr, chip = p.chip, any = false
+        // das nächste Stück läuft schon an, während das laufende gezeigt wird: so entsteht am Schnitt keine Pause
+        var next = open(r, 0, hdr: hdr, chip: chip)
+        for k in p.pieces.indices {
+            var src = next
+            next = k + 1 < p.pieces.count ? open(r, k + 1, hdr: hdr, chip: chip) : nil
+            var i = 0
+            while !r.stopped {
+                guard let s = src else { break }
+                if StreamPlayer.fill(s, raw, size) < size {
+                    // der Apple-Chip kann diesen Film nicht entpacken: ohne ihn (HDR dann ohne Umrechnung)
+                    if !any && (hdr || chip) && !r.stopped {
+                        hdr = false; chip = false
+                        src = open(r, k, hdr: false, chip: false)
+                        next = k + 1 < p.pieces.count ? open(r, k + 1, hdr: false, chip: false) : nil
+                        continue
+                    }
+                    break
+                }
+                let f = p.pieces[k].at + i, t = Double(f) / p.fps
+                i += 1
+                // zu spät: Bild auslassen; weit zurück: Uhr anhalten, bis es wieder reicht
+                if any && r.started {
+                    let late = clock - t
+                    if late > 0.7 && !r.waiting { r.waiting = true; waits += 1; sync.setRate(0, time: sync.currentTime()) }
+                    if late > 1 / p.fps { dropped += 1; continue }
+                    if r.waiting && !r.stopped { r.waiting = false; DispatchQueue.main.async { [weak self] in if let self, self.run === r { self.sync.rate = 1 } } }
+                }
+                while !r.stopped && (!show.isReadyForMoreMediaData || t > (r.started ? clock : 0) + 0.3) { usleep(3000) }
+                guard !r.stopped, var pic = buffer() else { break }
+                CVPixelBufferLockBaseAddress(pic, [])
+                for (plane, rows, from) in [(0, h, 0), (1, h / 2, w * h)] {
+                    guard let to = CVPixelBufferGetBaseAddressOfPlane(pic, plane) else { continue }
+                    let step = CVPixelBufferGetBytesPerRowOfPlane(pic, plane)
+                    for y in 0..<rows { memcpy(to + y * step, raw + from + y * w, w) }
+                }
+                CVPixelBufferUnlockBaseAddress(pic, [])
+                let fadeK = box.fade(at: (Double(EditModel.sourceFrame(f, p.pieces)) + 0.01) / p.fps)
+                if let img = PreviewCompositor.adjust(CIImage(cvPixelBuffer: pic), box, fadeK), let out = buffer() {
+                    PreviewCompositor.context.render(img, to: out)
+                    pic = out
+                }
+                var desc: CMVideoFormatDescription?, sample: CMSampleBuffer?
+                CMVideoFormatDescriptionCreateForImageBuffer(allocator: nil, imageBuffer: pic, formatDescriptionOut: &desc)
+                var time = CMSampleTimingInfo(duration: CMTime(seconds: 1 / p.fps, preferredTimescale: 90000), presentationTimeStamp: CMTime(seconds: t, preferredTimescale: 90000), decodeTimeStamp: .invalid)
+                if let desc { CMSampleBufferCreateReadyWithImageBuffer(allocator: nil, imageBuffer: pic, formatDescription: desc, sampleTiming: &time, sampleBufferOut: &sample) }
+                if let sample, !r.stopped { show.enqueue(sample); tapVideo?(f, pic, r.started ? t - clock : 0) }
+                if !any { any = true; ready(r, video: true) }
+            }
+            if r.stopped { return }
+        }
+        if !any { DispatchQueue.main.async { [weak self] in if let self, self.run === r { self.stop(); self.onFail() } } }
+    }
+
+    private func pumpAudio(_ r: Run) {
+        guard let stream = r.plan.audio, !r.stopped else { return }
+        let p = r.plan, hz = Double(StreamPlayer.rate), chunk = 2400
+        var fmt = AudioStreamBasicDescription(mSampleRate: hz, mFormatID: kAudioFormatLinearPCM, mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+                                              mBytesPerPacket: 8, mFramesPerPacket: 1, mBytesPerFrame: 8, mChannelsPerFrame: 2, mBitsPerChannel: 32, mReserved: 0)
+        var desc: CMAudioFormatDescription?
+        CMAudioFormatDescriptionCreate(allocator: nil, asbd: &fmt, layoutSize: 0, layout: nil, magicCookieSize: 0, magicCookie: nil, extensions: nil, formatDescriptionOut: &desc)
+        func open(_ k: Int) -> FileHandle? {
+            let x = p.pieces[k], len = Double(x.to - x.from + 1) / p.fps
+            return r.start(["-ss", String(format: "%.4f", Double(x.from) / p.fps), "-i", p.path, "-map", "0:\(stream)",
+                            "-af", "aresample=\(StreamPlayer.rate):async=1:first_pts=0,aformat=channel_layouts=stereo,apad,atrim=end=" + String(format: "%.4f", len), "-f", "f32le", "-"])
+        }
+        var buf = [Float](repeating: 0, count: chunk * 2), told = false
+        var next = open(0)
+        for k in p.pieces.indices {
+            let src = next
+            next = k + 1 < p.pieces.count ? open(k + 1) : nil
+            var at = Int((Double(p.pieces[k].at) / p.fps * hz).rounded())
+            while !r.stopped, let s = src {
+                let got = buf.withUnsafeMutableBytes { StreamPlayer.fill(s, $0.baseAddress!, $0.count) } / 8
+                guard got > 0 else { break }
+                let t = Double(at) / hz
+                while !r.stopped && (!sound.isReadyForMoreMediaData || t > (r.started ? clock : 0) + 0.6) { usleep(5000) }
+                guard !r.stopped else { return }
+                // Tonblende, innerhalb eines Bildes gleichmäßig
+                let fade = self.fade
+                if fade.fadeIn || fade.fadeOut {
+                    var last = -1, g: (Float, Float) = (1, 1)
+                    for n in 0..<got {
+                        let x = Double(at + n) / hz * p.fps, f = Int(x)
+                        if f != last { last = f; g = fade.gain(EditModel.sourceFrame(f, p.pieces)) }
+                        let v = g.0 + (g.1 - g.0) * Float(x - Double(f))
+                        buf[2 * n] *= v; buf[2 * n + 1] *= v
+                    }
+                }
+                var block: CMBlockBuffer?, sample: CMSampleBuffer?
+                CMBlockBufferCreateWithMemoryBlock(allocator: nil, memoryBlock: nil, blockLength: got * 8, blockAllocator: nil, customBlockSource: nil, offsetToData: 0, dataLength: got * 8, flags: kCMBlockBufferAssureMemoryNowFlag, blockBufferOut: &block)
+                if let block, let desc {
+                    _ = buf.withUnsafeBytes { CMBlockBufferReplaceDataBytes(with: $0.baseAddress!, blockBuffer: block, offsetIntoDestination: 0, dataLength: got * 8) }
+                    CMAudioSampleBufferCreateReadyWithPacketDescriptions(allocator: nil, dataBuffer: block, formatDescription: desc, sampleCount: got,
+                                                                         presentationTimeStamp: CMTime(value: Int64(at), timescale: Int32(StreamPlayer.rate)), packetDescriptions: nil, sampleBufferOut: &sample)
+                }
+                if let sample { sound.enqueue(sample) }
+                tapAudio?(at, Array(buf[0..<(got * 2)]))
+                at += got
+                if !told && t > 0.15 { told = true; ready(r, video: false) }
+            }
+            if r.stopped { return }
+        }
+        if !told { ready(r, video: false) }
+    }
+}
+
+struct StreamSurface: NSViewRepresentable {
+    let stream: StreamPlayer
+    final class Host: NSView {
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+        override func layout() { super.layout(); CATransaction.begin(); CATransaction.setDisableActions(true); layer?.sublayers?.first?.frame = bounds; CATransaction.commit() }
+    }
+    func makeNSView(context: Context) -> NSView {
+        let v = Host()
+        v.wantsLayer = true
+        v.layer?.addSublayer(stream.layer)
+        return v
+    }
+    func updateNSView(_ v: NSView, context: Context) {}
 }
 
 /// Ton beim Springen und Ziehen: spielt ein kurzes Stück ab dem angezeigten Bild, damit man nach Gehör schneiden kann.
@@ -3194,7 +3472,7 @@ final class EditModel: ObservableObject {
     let urlAsset: AVURLAsset
     /// für Formate, die macOS nicht abspielen kann (z. B. MKV): Standbilder über ffmpeg
     @Published var still: NSImage?
-    @Published var cur = 0 { didSet { if !playing { show() } } }
+    @Published var cur = 0 { didSet { if !playing { if starting { stream.stop(); starting = false }; show() } } }
     @Published var inF = 0 { didSet { fadeChanged() } }
     @Published var outF = 0 { didSet { fadeChanged() } }
     @Published var fadeIn = false { didSet { fadeChanged(); colorChanged() } }
@@ -3477,7 +3755,6 @@ final class EditModel: ObservableObject {
         if let item = player?.currentItem {
             item.videoComposition = PreviewCompositor.composition(asset, colors) { $0 }
         }
-        if player == nil { note = tr("Format nicht abspielbar, Vorschau nur als Standbild.", "Format can’t be played, still preview only.") }
         if let p = player {
             p.isMuted = false
             timeObserver = p.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 50), queue: .main) { [weak self] t in
@@ -3532,6 +3809,7 @@ final class EditModel: ObservableObject {
 
     /// kurz nach der letzten Änderung vorbereiten, damit die Leertaste ohne Wartezeit startet
     private func cutsChanged() {
+        if player == nil { if playing || starting { stopStream() }; return }
         if usingCut && playing { togglePlay() }
         prepareRun += 1
         pieces = []
@@ -3623,6 +3901,73 @@ final class EditModel: ObservableObject {
                 if let self, self.cutRun == run { self.showCut = false }
             }
         }
+    }
+
+    // MARK: Formate abspielen, die macOS nicht kann
+
+    lazy var stream: StreamPlayer = {
+        let s = StreamPlayer(colors)
+        s.onStart = { [weak self] in
+            guard let self, self.starting else { return }
+            self.starting = false; self.playing = true; self.showCut = true
+        }
+        s.onFrame = { [weak self] f in
+            guard let self, self.playing else { return }
+            let x = EditModel.sourceFrame(f, self.pieces)
+            if x != self.cur { self.cur = x }
+        }
+        s.onEnd = { [weak self] in
+            guard let self, self.playing, let l = self.pieces.last else { return }
+            self.stopStream(at: l.to)
+        }
+        s.onFail = { [weak self] in
+            self?.starting = false; self?.playing = false
+            self?.note = tr("Abspielen an dieser Stelle nicht möglich.", "Can’t play at this position.")
+        }
+        return s
+    }()
+    /// zwischen Play und dem ersten Bild
+    @Published var starting = false
+
+    /// ohne Angabe im Film gilt wie bei macOS: ab 720 Zeilen Rec. 709, darunter Rec. 601
+    private var colorHint: String {
+        guard !info.hdr, info.colorSpace.isEmpty || info.colorSpace == "unknown" else { return "" }
+        let c = info.height >= 720 ? "bt709" : "smpte170m"
+        return "setparams=colorspace=\(c):color_primaries=\(c):color_trc=\(c),"
+    }
+
+    private func toggleStream() {
+        skimSound?.hush()
+        picking = false
+        if playing || starting { stopStream(); return }
+        // Start und Halt wie beim normalen Player
+        if cur >= frames - 1 { cur = inF }
+        stopAtOut = cur < outF
+        if let c = skipped.first(where: { $0.contains(cur) }) { cur = min(frames - 1, c.upperBound + 1) }
+        let last = stopAtOut ? outF : frames - 1
+        var list: [Piece] = [], a = cur, at = 0
+        for c in skipped where c.upperBound >= a && c.lowerBound <= last {
+            if c.lowerBound > a { list.append(Piece(from: a, to: c.lowerBound - 1, at: at)); at += c.lowerBound - a }
+            a = c.upperBound + 1
+        }
+        if a <= last { list.append(Piece(from: a, to: last, at: at)) }
+        guard !list.isEmpty else { return }
+        pieces = list
+        note = ""
+        // höchstens 1280 breit, das reicht fürs Fenster und hält auch langsamere Macs im Takt
+        let w = max(2, min(1280, info.width) / 2 * 2), h = max(2, Int((Double(w) * vh / vw / 2).rounded()) * 2)
+        starting = true
+        fadeSound()
+        stream.play(StreamPlayer.Plan(path: job.source.path, video: info.videoIndex, audio: info.audioIndex, width: w, height: h, fps: fps,
+                                      rate: info.fpsNum > 0 && info.fpsDen > 0 ? "\(info.fpsNum)/\(info.fpsDen)" : "\(fps)",
+                                      head: colorHint + (info.interlaced ? "bwdif=mode=send_frame," : ""), hdr: info.hdr,
+                                      chip: info.chipDecode, pieces: list))
+    }
+
+    func stopStream(at f: Int? = nil) {
+        stream.stop()
+        starting = false; playing = false
+        cur = f ?? cur   // lädt das Standbild, erst danach verschwindet das letzte Bild
     }
 
     // MARK: Widerrufen und Wiederholen
@@ -3767,28 +4112,42 @@ final class EditModel: ObservableObject {
             p.seek(to: time(cur), toleranceBefore: .zero, toleranceAfter: .zero)
             return
         }
-        guard let ffmpeg = Tools.ffmpeg else { return }
+        guard !playing, let ffmpeg = Tools.ffmpeg else { return }
         stillRequest += 1
         // -ss liefert das erste Bild AB dieser Zeit, darum unten ein ganzes Bild früher ansetzen
         let req = stillRequest, t = (Double(cur) + 0.5) / fps, rate = fps, src = job.source.path
         var ci = info
         if !showOriginal { ci.mids = bright; ci.curve = contr; ci.saturation = satur; ci.warmth = warm; ci.look = cine; ci.white = white; ci.whiteMix = whiteMix }
-        let eq = ci.colorFilter
+        // Blende wie im Film: Bild in einer Blende abgedunkelt zeigen
+        let k = colors.fade(at: (Double(cur) + 0.5) / fps)
+        stillFade = k
+        let eq = [ci.colorFilter, k < 0.999 ? String(format: "format=yuv420p,lutyuv=y=16+(val-16)*%.4f:u=128+(val-128)*%.4f:v=128+(val-128)*%.4f", k, k, k) : ""]
+            .filter { !$0.isEmpty }.joined(separator: ",")
+        let hint = colorHint, isHDR = info.hdr, chip = info.chipDecode
         stillQueue.async { [weak self] in
             guard let self, req == self.stillRequest else { return }
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: ffmpeg)
-            p.arguments = ["-hide_banner", "-nostdin", "-v", "error", "-ss", String(format: "%.4f", max(0, t - 1 / rate)), "-i", src,
-                           "-frames:v", "1", "-vf", "scale=1280:-2" + (eq.isEmpty ? "" : "," + eq), "-f", "image2pipe", "-c:v", "png", "-"]
-            let out = Pipe(); p.standardOutput = out; p.standardError = FileHandle.nullDevice
-            guard (try? p.run()) != nil else { return }
-            let data = out.fileHandleForReading.readDataToEndOfFile()
-            p.waitUntilExit()
+            var data = Data()
+            // HDR wie beim Kodieren umrechnen; geht das auf dem Apple-Chip nicht, ohne Umrechnung
+            for hdr in isHDR ? [true, false] : [false] where data.isEmpty {
+                let p = Process()
+                p.executableURL = URL(fileURLWithPath: ffmpeg)
+                p.arguments = ["-hide_banner", "-nostdin", "-v", "error"] + (hdr ? MediaInfo.hdrInput : chip ? ["-hwaccel", "videotoolbox"] : [])
+                    + ["-ss", String(format: "%.4f", max(0, t - 1 / rate)), "-i", src, "-frames:v", "1",
+                       "-vf", (hdr ? MediaInfo.hdrFilters.joined(separator: ",") + "," : hint) + "scale=1280:-2,format=yuv420p" + (eq.isEmpty ? "" : "," + eq), "-f", "image2pipe", "-c:v", "png", "-"]
+                let out = Pipe(); p.standardOutput = out; p.standardError = FileHandle.nullDevice
+                guard (try? p.run()) != nil else { break }
+                data = out.fileHandleForReading.readDataToEndOfFile()
+                p.waitUntilExit()
+            }
             // Farbraum wie im Player, sonst springt die Helligkeit, wenn ein Filter dazukommt
             var img = NSImage(data: data)
             if let s = CGImageSourceCreateWithData(data as CFData, nil), let raw = CGImageSourceCreateImageAtIndex(s, 0, nil),
                let space = videoSpace, let c = raw.copy(colorSpace: space) { img = NSImage(cgImage: c, size: .zero) }
-            DispatchQueue.main.async { [img] in if req == self.stillRequest, let img { self.still = img } }
+            DispatchQueue.main.async { [img] in
+                guard req == self.stillRequest else { return }
+                if let img { self.still = img }
+                if !self.playing { self.showCut = false }   // das letzte Bild des Abspielens erst jetzt ausblenden
+            }
         }
     }
 
@@ -3842,6 +4201,7 @@ final class EditModel: ObservableObject {
         let removed = cuts.reduce(0) { $0 + max(0, min($1.upperBound, outF) - max($1.lowerBound, inF) + 1) }
         let len = Double(outF + 1 - inF - removed) / fps
         colors.setFade(inF, outF, fadeIn, fadeOut, fps, min(fadeSeconds, len / 3) * fps)
+        if player == nil, !playing, stillFade >= 0, abs(colors.fade(at: (Double(cur) + 0.5) / fps) - stillFade) > 0.001 { show() }
         fadeFrames = max(1, Int((min(fadeSeconds, len / 3) * fps).rounded()))
         // beim Ziehen am Anfang oder Ende nur einmal je Durchlauf
         guard !soundPending else { return }
@@ -3849,9 +4209,14 @@ final class EditModel: ObservableObject {
         DispatchQueue.main.async { [weak self] in self?.soundPending = false; self?.fadeSound() }
     }
     private var fadeFrames = 1, soundPending = false
+    private var stillFade = -1.0
 
     /// Tonblende für die Vorschau, gleichmäßig wie afade beim Export; außerhalb des Ausschnitts volle Lautstärke
     private func fadeSound() {
+        if player == nil {
+            stream.fade = SoundFade(inF: inF, outF: outF, cuts: cuts, fadeIn: fadeIn, fadeOut: fadeOut, n: Double(fadeFrames))
+            return
+        }
         // Bild, bis zu dem ab hier n behaltene Bilder vergehen (Bilder in entfernten Bereichen zählen nicht)
         func walk(_ from: Int, _ step: Int) -> Int {
             var f = from, n = fadeFrames
@@ -3905,7 +4270,7 @@ final class EditModel: ObservableObject {
     }
 
     func togglePlay() {
-        guard let p = player else { return }
+        guard let p = player else { toggleStream(); return }
         skimSound?.hush()
         picking = false
         if playing && usingCut {
@@ -4676,7 +5041,12 @@ struct EditorPreview: View {
                             PlayerSurface(player: m.cutPlayer).opacity(m.showCut ? 1 : 0)
                         }
                     }
-                    else if let img = m.still { Image(nsImage: img).resizable() }
+                    else if let img = m.still {
+                        ZStack {
+                            Image(nsImage: img).resizable()
+                            StreamSurface(stream: m.stream).opacity(m.showCut ? 1 : 0)
+                        }
+                    }
                     else { ProgressView().controlSize(.small) }
                 }
                 .frame(width: m.vw * s, height: m.vh * s)
@@ -5015,8 +5385,7 @@ struct EditorView: View {
                 .frame(maxWidth: .infinity)
                 HStack(spacing: 10) {
                     Button { m.step(-1) } label: { Image(systemName: "chevron.left") }.tip(tr("Ein Bild zurück (←)", "One frame back (←)"))
-                    Button { m.togglePlay() } label: { Image(systemName: m.playing ? "pause.fill" : "play.fill").frame(width: 22) }
-                        .disabled(m.player == nil)
+                    Button { m.togglePlay() } label: { Image(systemName: m.playing || m.starting ? "pause.fill" : "play.fill").frame(width: 22) }
                         .tip(tr("Abspielen / Anhalten (Leertaste)", "Play / pause (space)"))
                     Button { m.step(1) } label: { Image(systemName: "chevron.right") }.tip(tr("Ein Bild vor (→)", "One frame forward (→)"))
                     if m.info.audioIndex != nil { skimButton }
@@ -5182,6 +5551,7 @@ final class EditorController: NSObject, NSWindowDelegate {
         monitor = nil
         model.player?.pause()
         model.cutPlayer.pause()
+        if model.player == nil { model.stream.stop() }
         model.skimSound?.close()
         EditorController.open[model.job.id] = nil
         sharedQueue.editingChanged()
@@ -7314,7 +7684,7 @@ struct HelpTopic: Identifiable {
             .point(tr("Mehrere Folgen aus einer Aufnahme", "Several episodes from one recording"), tr("Rechtsklick › „Duplizieren“ (⌘D), dann das Duplikat schneiden.", "Right-click › “Duplicate” (⌘D), then trim the duplicate.")),
             .point(tr("Audio-Skimming", "Audio skimming"), tr("Ton beim Springen und Ziehen. Schalter neben Play.", "Sound while stepping and dragging. Switch next to Play.")),
             .point(tr("Blenden", "Fades"), tr("Im Reiter „Schnitt“, Dauer in den Einstellungen (⌘,).", "In the “Trim” tab, duration in Settings (⌘,).")),
-            .point(tr("MKV und andere", "MKV and others"), tr("Von macOS nicht abspielbar: Vorschau nur als Standbild, Schnitt möglich.", "Can’t be played by macOS: still preview only, trimming works.")),
+            .point(tr("MKV und andere", "MKV and others"), tr("Vorschau über FFmpeg, höchstens 1280 Bildpunkte breit.", "Preview via FFmpeg, up to 1280 pixels wide.")),
         ]),
         HelpTopic(id: 3, title: tr("Zuschnitt", "Crop"), icon: "crop", items: [
             .point(tr("Rahmen ziehen", "Drag the frame"), tr("Skaliert um die Mitte. ⌥ nur die gezogene Seite, ⇧ proportional.", "Scales around the center. ⌥ dragged side only, ⇧ proportional.")),
@@ -7786,6 +8156,56 @@ if let i = cli.firstIndex(of: "--updatetest"), cli.count > i + 1 {
     u.api = URL(string: "https://gibtsnicht.invalid/")!; u.search(ask: false); wait(); print("ohne Verbindung:", u.text)
     u.search(quiet: true, ask: false); wait(); print("ohne Verbindung beim Start: „\(u.text)“")
     u.api = real; exit(0)
+}
+// Testmodus: "Movie Butler" --stromtest <Film> <Ausgabeordner>: Vorschau über FFmpeg messen (Takt, Blenden, Schnitt, Ton)
+if let i = cli.firstIndex(of: "--stromtest"), cli.count > i + 2 {
+    let job = Job(source: URL(fileURLWithPath: cli[i + 1])), dir = URL(fileURLWithPath: cli[i + 2])
+    do { job.info = try probe(job.source) } catch { print("Fehler:", error.localizedDescription); exit(1) }
+    let m = EditModel(job: job)
+    func sec(_ s: Double) -> Int { Int((s * m.fps).rounded()) }
+    func spin(_ s: Double, _ until: () -> Bool = { false }) { let e = Date().addingTimeInterval(s); while Date() < e && !until() { RunLoop.main.run(until: Date().addingTimeInterval(0.005)) } }
+    if let item = m.player?.currentItem {
+        // Gegenprobe für den normalen Player: Bild mitten in der Einblendung
+        m.fadeSeconds = 1; m.inF = sec(2); m.fadeIn = true
+        let g = AVAssetImageGenerator(asset: item.asset); g.videoComposition = item.videoComposition
+        g.requestedTimeToleranceBefore = .zero; g.requestedTimeToleranceAfter = .zero
+        if let c = try? g.copyCGImage(at: m.time(sec(2.5)), actualTime: nil) { try? NSBitmapImageRep(cgImage: c).representation(using: .png, properties: [:])?.write(to: dir.appendingPathComponent("bild-\(sec(0.5)).png")) }
+        print("macOS spielt diesen Film selbst ab"); exit(0)
+    }
+    print("\(m.frames) Bilder, \(m.fps) B/s, HDR \(m.info.hdr), Zeilensprung \(m.info.interlaced)")
+    m.stream.volume = 0
+    m.fadeSeconds = 1; m.inF = sec(2); m.outF = sec(16); m.fadeIn = true; m.fadeOut = true
+    m.cuts = [sec(6)...(sec(8) - 1), sec(9)...(sec(12) - 1)]
+    spin(0.4)
+    let lock = NSLock(); var seen: [(Int, Double)] = [], pcm: [Int: [Float]] = [:]
+    let marks: Set<Int> = [0, sec(0.5), sec(3), sec(4) + 2, sec(5) + 2, sec(8.5), sec(9) - 1]
+    m.stream.tapVideo = { f, b, ahead in
+        var img: CGImage?
+        if marks.contains(f) { img = PreviewCompositor.context.createCGImage(CIImage(cvPixelBuffer: b), from: CGRect(x: 0, y: 0, width: CVPixelBufferGetWidth(b), height: CVPixelBufferGetHeight(b)), format: .RGBA8, colorSpace: videoSpace) }
+        lock.lock(); seen.append((f, ahead)); lock.unlock()
+        if let img { try? NSBitmapImageRep(cgImage: img).representation(using: .png, properties: [:])?.write(to: dir.appendingPathComponent("bild-\(f).png")) }
+    }
+    m.stream.tapAudio = { at, x in lock.lock(); pcm[at] = x; lock.unlock() }
+    m.cur = m.inF; spin(0.3)
+    var t = Date(); m.togglePlay(); spin(30) { m.playing || !m.starting }
+    let wait = Date().timeIntervalSince(t); t = Date()
+    var jumps: [String] = [], old = m.cur
+    spin(30) { if m.cur > old + 3 || m.cur < old { jumps.append("\(old)→\(m.cur)") }; old = m.cur; return !m.playing }
+    lock.lock(); let s = seen, a = pcm.sorted { $0.key < $1.key }; lock.unlock()
+    print(String(format: "Start nach %.2f s, lief %.2f s (soll 9.04), Halt bei Bild %d (soll %d), Sprünge %@", wait, Date().timeIntervalSince(t), m.cur, m.outF, jumps.joined(separator: " ")))
+    print("Bilder gezeigt \(s.count), der Reihe nach: \(zip(s, s.dropFirst()).allSatisfy { $1.0 == $0.0 + 1 }), ausgelassen \(m.stream.dropped), Uhr angehalten \(m.stream.waits), knappster Vorlauf \(String(format: "%.2f", s.dropFirst(10).map(\.1).min() ?? 0)) s")
+    var d = Data(); a.forEach { $0.value.withUnsafeBufferPointer { d.append(Data(buffer: $0)) } }
+    print("Ton lückenlos: \(zip(a, a.dropFirst()).allSatisfy { abs($0.key + $0.value.count / 2 - $1.key) <= 2 }), \(String(format: "%.3f", Double(d.count) / 8 / 48000)) s")
+    try? d.write(to: dir.appendingPathComponent("ton.pcm"))
+    // Standbild zum Vergleich mit dem Bild beim Abspielen
+    m.still = nil; m.cur = m.inF + sec(3); spin(10) { m.still != nil }
+    try? m.still?.tiffRepresentation?.write(to: dir.appendingPathComponent("standbild-\(sec(3)).tiff"))
+    // Anhalten, Abbrechen, Weiterspielen
+    m.stream.tapVideo = nil; m.stream.tapAudio = nil
+    m.cur = m.inF; m.togglePlay(); let s1 = m.starting; m.togglePlay(); print("Abbrechen:", s1, "->", m.starting, m.playing)
+    m.togglePlay(); spin(10) { m.playing }; spin(1); m.togglePlay(); let c = m.cur; spin(1); print("Pause bei Bild \(c), steht: \(m.cur == c), Bild zurück an Standbild: \(!m.showCut)")
+    m.togglePlay(); spin(10) { m.playing }; spin(0.5); print("weiter ab \(c): \(m.cur > c)"); m.stopStream(); spin(0.3)
+    exit(0)
 }
 // Testmodus: "Movie Butler" --startbild <Bild.png> [hell]: zeichnet das leere Hauptfenster
 if let i = cli.firstIndex(of: "--startbild"), cli.count > i + 1 {

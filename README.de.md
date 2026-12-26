@@ -56,7 +56,7 @@ Alles Weitere steht in der App im Menü „Hilfe“.
 - Der fertige Film enthält eine Tonspur in Stereo (AAC). Untertitel werden nicht übernommen.
 - HDR wird in SDR umgerechnet.
 - Beim (De)Muxen wird das Bild nur kopiert und behält sein Format. Das geht mit H.264, HEVC und AV1. Der Ton kann aus jeder gängigen Tondatei kommen.
-- Filme, die macOS nicht abspielen kann (zum Beispiel MKV), zeigt die Vorschau nur als Standbild. Bearbeiten und Kodieren funktioniert trotzdem.
+- Filme, die macOS nicht abspielen kann (zum Beispiel MKV, AVI oder WMV), spielt die Vorschau über FFmpeg ab, mit höchstens 1280 Bildpunkten Breite. Reicht die Leistung des Macs nicht, lässt sie einzelne Bilder aus. Auf den fertigen Film hat das keinen Einfluss.
 - Ohne Energiesparmodus kodiert der Mac schneller. Die App fragt, ob sie ihn so lange ausschalten soll. Stimmst du zu, verlangt macOS einmal dein Passwort. Damit wird die Datei `/etc/sudoers.d/moviebutler` angelegt, die nur das Umschalten des Energiesparmodus erlaubt. Mit „Anlassen“ wird nichts eingerichtet.
 
 ## Getestet mit
